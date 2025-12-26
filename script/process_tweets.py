@@ -44,46 +44,60 @@ class TweetProcessor(object):
 		Returns:
 			the ID of the last Tweet that has already been processed.
 		"""
-		result = self.engine.execute(queries.SELECT_LAST_PROCESSED_ID).fetchone()
+		try:
+			result = self.engine.execute(queries.SELECT_LAST_PROCESSED_ID).fetchone()
 
-		if result is None:
-			raise InvalidStateError('Last processed Tweet ID was not set in the database.')
+			if result is None:
+				raise InvalidStateError('Last processed Tweet ID was not set in the database.')
 
-		return result['last_processed_id']
+			return result['last_processed_id']
+		except sqlalchemy.exc.SQLAlchemyError as e:
+			logger.error(f"Database error in get_last_processed_id: {e}", exc_info=True)
+			raise
+		except Exception as e:
+			logger.error(f"Unexpected error in get_last_processed_id: {e}", exc_info=True)
+			raise
 
 	def score_tweets(self, start_id):
 		"""
-		Updates each Tweet with a calculated sentiment score. 
+		Updates each Tweet with a calculated sentiment score.
 
 		Args:
 			start_id: will score all Tweets with IDs >= to this value.
-		Returns: 
+		Returns:
 			the ID of the last tweet that was assigned a score.
 		"""
-		with self.engine.connect() as connection:
-			tweets = connection.execute(queries.SELECT_TWEETS, start_id, MAX_BATCH_SIZE)
-			
-			trans = connection.begin()
-			tweet_id = None
-			
-			# generate update statements and execute
-			stmts = []
-			for tweet in tweets:
-				scores = self.sent_analyzer.polarity_scores(tweet.text)
-				tweet_id = tweet[0]
-				"""
-				Raw string substitution seems to improve performance by a lot over SQLAlchemy update method.
-				Performance bottleneck is here and parameters are internally generated.
-				"""
-				stmts.append(queries.UPDATE_TWEET_SCORE.format(score=scores['compound'], tweet_id=tweet_id))
-			if len(stmts) > 0:
-				connection.execute(';'.join(stmts)) 
-			
-				trans.commit()
-			last_id = tweet_id
-			"""ID of the last tweet processed (max ID) will determine the range of tweets to compute aggregates for
-			and will be set as the last_processed_id at the end of that transaction. None if no tweets updated"""
-		return last_id 
+		try:
+			with self.engine.connect() as connection:
+				tweets = connection.execute(queries.SELECT_TWEETS, start_id, MAX_BATCH_SIZE)
+
+				trans = connection.begin()
+				tweet_id = None
+
+				# generate update statements and execute
+				stmts = []
+				for tweet in tweets:
+					scores = self.sent_analyzer.polarity_scores(tweet.text)
+					tweet_id = tweet[0]
+					"""
+					Raw string substitution seems to improve performance by a lot over SQLAlchemy update method.
+					Performance bottleneck is here and parameters are internally generated.
+					"""
+					stmts.append(queries.UPDATE_TWEET_SCORE.format(score=scores['compound'], tweet_id=tweet_id))
+				if len(stmts) > 0:
+					connection.execute(';'.join(stmts))
+
+					trans.commit()
+				last_id = tweet_id
+				"""ID of the last tweet processed (max ID) will determine the range of tweets to compute aggregates for
+				and will be set as the last_processed_id at the end of that transaction. None if no tweets updated"""
+			return last_id
+		except sqlalchemy.exc.SQLAlchemyError as e:
+			logger.error(f"Database error in score_tweets: {e}", exc_info=True)
+			raise
+		except Exception as e:
+			logger.error(f"Unexpected error in score_tweets: {e}", exc_info=True)
+			raise 
 
 	def get_updated_aggregates(self, timestamps, interval=INTERVAL_15MIN):
 		"""
@@ -171,16 +185,32 @@ class TweetProcessor(object):
 		self.process_tweets()
 
 def main():
-	logging.basicConfig()
+	logging.basicConfig(
+		level=logging.INFO,
+		format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+	)
+	logger.info("Starting tweet processor...")
+
 	socketio = SocketIO(message_queue=config.MESSAGE_QUEUE)
 	processor = TweetProcessor(engine, socket=socketio)
-	last_exec = 0
+	retry_delay = DB_CONNECTION_ERROR_WAIT_TIME
+	max_retry_delay = 300
+
 	while True:
 		try:
 			processor.rate_limited_process_tweets()
+			retry_delay = DB_CONNECTION_ERROR_WAIT_TIME
 		except sqlalchemy.exc.OperationalError as e:
-			logging.exception(e)
-			time.sleep(DB_CONNECTION_ERROR_WAIT_TIME)
+			logger.error(f"Database connection error: {e}. Retrying in {retry_delay}s...")
+			time.sleep(retry_delay)
+			retry_delay = min(retry_delay * 2, max_retry_delay)
+		except KeyboardInterrupt:
+			logger.info("Shutting down gracefully...")
+			break
+		except Exception as e:
+			logger.exception(f"Unexpected error in main loop: {e}. Retrying in {retry_delay}s...")
+			time.sleep(retry_delay)
+			retry_delay = min(retry_delay * 2, max_retry_delay)
 
 if __name__ == '__main__':
 	main()

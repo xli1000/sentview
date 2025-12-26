@@ -9,13 +9,17 @@
 		sentimentData.loadSentiment()
 			.then(
 				null,
-				function() { /*error*/ }
+				function(error) {
+					console.error('Failed to load sentiment data:', error);
+					// Could display error message to user here
+					// For example: vm.error = 'Unable to load sentiment data. Please try again later.';
+				}
 			);
-		
+
 		var vm = this;
-		
+
 		vm.timeSeries = sentimentData.timeSeries;
 		vm.summary = sentimentData.summary;
-		
+
 	}
 }());

@@ -115,21 +115,27 @@ class TermAnalyzer(object):
 		"""
 		Computes lists of significant terms for positive and negative tweets, storing them in a database row
 		Args
-			ts: Time to 
+			ts: Time to analyze (Unix timestamp). If None, uses current time.
 		"""
-		start, end = self.get_interval(ts=ts)
-		neg_tweets, pos_tweets = self.get_tweets_in_range(start, end)
-		term_lists = self.get_term_scores([neg_tweets, pos_tweets])
-		if len(term_lists[0]) + len(term_lists[1]) > 0:
-			data = {}
-			for (i, key) in [(0, 'negative'), (1, 'positive')]:
-			 	data[key] = { term: score for (term, score) in term_lists[i] }
-			json_data = json.dumps(data)
-			connection = self.db_engine.connect()
-			connection.execute(queries.INSERT_TERM_DATA, end.datetime, json_data, json_data )
-			connection.close()
-		else:
-			logger.warn('No terms')
+		try:
+			start, end = self.get_interval(ts=ts)
+			neg_tweets, pos_tweets = self.get_tweets_in_range(start, end)
+			term_lists = self.get_term_scores([neg_tweets, pos_tweets])
+			if len(term_lists[0]) + len(term_lists[1]) > 0:
+				data = {}
+				for (i, key) in [(0, 'negative'), (1, 'positive')]:
+					data[key] = { term: score for (term, score) in term_lists[i] }
+				json_data = json.dumps(data)
+				with self.db_engine.connect() as connection:
+					connection.execute(queries.INSERT_TERM_DATA, end.datetime, json_data, json_data)
+			else:
+				logger.warn('No terms')
+		except sqlalchemy.exc.SQLAlchemyError as e:
+			logger.error(f"Database error in analyze_tweets: {e}", exc_info=True)
+			raise
+		except Exception as e:
+			logger.error(f"Unexpected error in analyze_tweets: {e}", exc_info=True)
+			raise
 
 	@staticmethod
 	def get_interval(ts=None, shift=-60, interval_size=DEFAULT_INTERVAL_SIZE):
@@ -146,22 +152,28 @@ class TermAnalyzer(object):
 		return start, end
 				
 	def get_tweets_in_range(self, start, end):
-		connection = self.db_engine.connect()
-		neg_tweets = []
-		pos_tweets = []
-		for (compare_sign, threshold) in [('>', POSITIVE_THRESHOLD), ('<', NEGATIVE_THRESHOLD)]:
-			query = (queries.SELECT_TWEETS_BY_TIME_RANGE_AND_SCORE
-						.format(compare_sign=compare_sign, threshold=threshold))
-			tweets = [ 
-				result['text'] for result in 
-				connection.execute(text(query), {'start':start.datetime, 'end': end.datetime}) 
-			]
-			if compare_sign == '>':
-				pos_tweets = tweets
-			else:
-				neg_tweets = tweets 
-		connection.close()
-		return neg_tweets, pos_tweets
+		try:
+			with self.db_engine.connect() as connection:
+				neg_tweets = []
+				pos_tweets = []
+				for (compare_sign, threshold) in [('>', POSITIVE_THRESHOLD), ('<', NEGATIVE_THRESHOLD)]:
+					query = (queries.SELECT_TWEETS_BY_TIME_RANGE_AND_SCORE
+								.format(compare_sign=compare_sign, threshold=threshold))
+					tweets = [
+						result['text'] for result in
+						connection.execute(text(query), {'start':start.datetime, 'end': end.datetime})
+					]
+					if compare_sign == '>':
+						pos_tweets = tweets
+					else:
+						neg_tweets = tweets
+			return neg_tweets, pos_tweets
+		except sqlalchemy.exc.SQLAlchemyError as e:
+			logger.error(f"Database error in get_tweets_in_range: {e}", exc_info=True)
+			raise
+		except Exception as e:
+			logger.error(f"Unexpected error in get_tweets_in_range: {e}", exc_info=True)
+			raise
 
 @click.command()
 @click.option('--loop/--no-loop', default=False)
@@ -171,27 +183,44 @@ class TermAnalyzer(object):
 @click.option('--start-time', type=float, default=None, 
 				help=('If specified, compute for this time instead of present.'
 				'Otherwise, use the present. Unix timestamp'))
-def main(run_interval=DEFAULT_INTERVAL_SIZE, 
-		loop=False, 
-		corpus_path=DEFAULT_CORPUS_PATH, 
+def main(run_interval=DEFAULT_INTERVAL_SIZE,
+		loop=False,
+		corpus_path=DEFAULT_CORPUS_PATH,
 		start_time=None):
+	logger.info("Starting term analyzer...")
+
 	term_analyzer = TermAnalyzer(corpus_path=corpus_path)
 	term_analyzer.load_or_create_tfidf()
-	ts = start_time 
+	ts = start_time
+	retry_delay = 1
+	max_retry_delay = 300
+
 	while True:
 		try:
 			term_analyzer.analyze_tweets(ts=ts)
+			retry_delay = 1
 		except sqlalchemy.exc.OperationalError as e:
-			logger.error('Problem with database connection.')
-			logger.exception(e)
+			logger.error(f"Database connection error: {e}. Retrying in {retry_delay}s...")
+			time.sleep(retry_delay)
+			retry_delay = min(retry_delay * 2, max_retry_delay)
+		except KeyboardInterrupt:
+			logger.info("Shutting down gracefully...")
+			break
+		except Exception as e:
+			logger.exception(f"Unexpected error: {e}. Retrying in {retry_delay}s...")
+			time.sleep(retry_delay)
+			retry_delay = min(retry_delay * 2, max_retry_delay)
 
 		if not loop:
 			break
 		elif ts is not None:
 			# if not using the present, calculate the time for the next interval
 			ts += DEFAULT_INTERVAL_SIZE
-		time.sleep(run_interval -  time.time() % run_interval )
+		time.sleep(run_interval -  time.time() % run_interval)
 
 if __name__ == '__main__':
-	logging.basicConfig()
+	logging.basicConfig(
+		level=logging.INFO,
+		format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+	)
 	main()
